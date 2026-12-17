@@ -31,7 +31,7 @@ from dataclasses import dataclass
 
 import pyluwen
 
-from dal_utils import ARC_TILE, noc_read32, open_chip
+from dal_utils import ARC_TILE, noc_read32, open_chip, wait_arc_boot
 
 logger = logging.getLogger(__name__)
 
@@ -320,12 +320,24 @@ def status(asic_id):
     return Status(tags[TAG_CCFGOVR_STATE], tags[TAG_CCFGOVR_SEQ])
 
 
-def leftover_overrides(asic_id):
+def banks_with_body(asic_id):
+    """Tags of the banks on SPI that hold a non-empty override, valid or not"""
+    found = []
+    for tag, bank in zip(BANK_TAGS, read_banks(asic_id)):
+        magic, _, body_len = struct.unpack_from("<3I", bank)
+        if magic == MAGIC and body_len:
+            found.append(tag)
+    return found
+
+
+def leftover_overrides(asic_id, both_banks=False):
     """
     Describe any override set on the card, or return "" if there is none.
     Both the firmware's report of the bank it booted with and the bank
     bh-mod reads on SPI are checked, so an override written but not booted
-    yet, or one bh-mod does not show, is still found
+    yet, or one bh-mod does not show, is still found. With both_banks, the
+    standby bank is checked too: `res --all` leaves the previous override
+    there, and the firmware falls back to it if the newer bank goes bad
     """
     found = []
     booted = status(asic_id)
@@ -334,7 +346,72 @@ def leftover_overrides(asic_id):
     on_spi = active_overrides(asic_id)
     if on_spi:
         found.append(f"on SPI: {on_spi}")
+    if both_banks:
+        with_body = banks_with_body(asic_id)
+        if with_body:
+            found.append(f"override body in {', '.join(with_body)}")
     return "; ".join(found)
+
+
+def find_overrides(chips, both_banks=False):
+    """
+    Check every chip in chips, returning ({chip: overrides found},
+    {chip: why it could not be read})
+    """
+    found = {}
+    unreadable = {}
+    for c in chips:
+        try:
+            desc = leftover_overrides(c, both_banks)
+        except Exception as e:
+            unreadable[c] = repr(e)
+            continue
+        if desc:
+            found[c] = desc
+    return found, unreadable
+
+
+def clear_overrides(chips, board_name, attempts=2):
+    """
+    Empty both banks on every chip in chips, reset, and check nothing is
+    left. chips is one chip or every chip on the host, which bh-mod and
+    tt-smi then target as a whole. Returns {chip: what is still set or why
+    it could not be read}, empty on success
+    """
+    target = chips[0] if len(chips) == 1 else None
+    left = {}
+    for attempt in range(attempts):
+        # Each write lands in the bank the other one is not using, so two
+        # leave neither with an override to fall back to
+        for _ in range(2):
+            result = run_bh_mod(target, "res", "--all")
+            if result.returncode != 0:
+                logger.warning(
+                    "bh-mod res --all failed (rc=%d): %s",
+                    result.returncode,
+                    result.stderr.strip()[-500:],
+                )
+                break
+        # Reset even after a failed write, it may bring a wedged chip back
+        rc = smi_reset(target, board_name)
+        if rc != 0:
+            logger.warning("tt-smi reset failed with %d", rc)
+        for c in chips:
+            try:
+                wait_arc_boot(c, timeout=60)
+            except TimeoutError as e:
+                logger.warning("Chip %d did not boot after clearing: %s", c, e)
+        found, unreadable = find_overrides(chips, both_banks=True)
+        left = {**found, **{c: f"could not read: {e}" for c, e in unreadable.items()}}
+        if not left:
+            return left
+        logger.warning(
+            "Overrides still set after clearing (attempt %d/%d): %s",
+            attempt + 1,
+            attempts,
+            left,
+        )
+    return left
 
 
 def boot_status(asic_id):

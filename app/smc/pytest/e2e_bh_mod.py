@@ -151,19 +151,22 @@ def _raw_banks(asic_id, addrs):
 @pytest.fixture(autouse=True)
 def restore_ccfgovr(asic_id, board_name):
     """
-    Clear any override a test left behind. A failure here is only logged, so
-    it does not hide the test's own result; the session teardown in conftest.py
-    fails the run if an override is still set at the end
+    Clear any override a test left behind in either bank, so the next test
+    starts from cmfwcfg with nothing to fall back to. A failure here is only
+    logged, so it does not hide the test's own result; the session teardown
+    in conftest.py fails the run if an override is still set at the end
     """
     yield
-    try:
-        if not ccfgovr.leftover_overrides(asic_id):
-            return
-    except Exception as e:
-        logger.warning("Could not read the ccfgovr overrides after the test: %s", e)
-    rc = ccfgovr.bh_mod_write(asic_id, board_name, "res", "--all")
-    if rc != 0:
-        logger.warning("Failed to clear ccfgovr overrides after the test (rc=%d)", rc)
+    found, unreadable = ccfgovr.find_overrides([asic_id], both_banks=True)
+    if not found and not unreadable:
+        return
+    if unreadable:
+        logger.warning(
+            "Could not read the ccfgovr overrides after the test: %s", unreadable
+        )
+    left = ccfgovr.clear_overrides([asic_id], board_name)
+    if left:
+        logger.error("Failed to clear ccfgovr overrides after the test: %s", left)
 
 
 @pytest.mark.smoke
@@ -343,7 +346,7 @@ def test_ccfgovr_all_chips(arc_chip_dut, board_name):
     count = _expected_chip_count(board_name)
     if count is None or count < 2:
         pytest.skip("single-chip board")
-    chips = range(count)
+    chips = list(range(count))
 
     baselines = {c: _read_vcore_power_limit(c) for c in chips}
     target = min(baselines.values()) - 5
@@ -356,11 +359,17 @@ def test_ccfgovr_all_chips(arc_chip_dut, board_name):
         expected = _write_all(chips, board_name, "res", "--all")
         _check_all(chips, expected, False, baselines)
     finally:
-        # restore_ccfgovr and the session teardown only look at asic_id
-        left = [c for c in chips if ccfgovr.leftover_overrides(c)]
-        if left:
-            logger.warning("Clearing ccfgovr overrides left on chips %s", left)
-            ccfgovr.bh_mod_write(None, board_name, "res", "--all")
+        # restore_ccfgovr only looks at asic_id
+        found, unreadable = ccfgovr.find_overrides(chips, both_banks=True)
+        if found or unreadable:
+            logger.warning(
+                "Clearing ccfgovr overrides on chips %s, unreadable chips %s",
+                found,
+                unreadable,
+            )
+            left = ccfgovr.clear_overrides(chips, board_name)
+            if left:
+                logger.error("Failed to clear ccfgovr overrides: %s", left)
 
 
 @pytest.mark.smoke

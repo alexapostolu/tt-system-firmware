@@ -13,7 +13,12 @@ sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 
 import ccfgovr_utils
 import smc_test_recovery
-from e2e_smoke import DeviceAdapter, _prepare_and_launch_dut, wait_arc_boot
+from e2e_smoke import (
+    DeviceAdapter,
+    _expected_chip_count,
+    _prepare_and_launch_dut,
+    wait_arc_boot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,35 +88,43 @@ def launched_arc_dut(unlaunched_dut, board_name, asic_id, skip_flash):
     return unlaunched_dut
 
 
-def _leftover_ccfgovr(asic_id):
-    try:
-        return ccfgovr_utils.leftover_overrides(asic_id)
-    except Exception as e:
-        # The card runs older firmware without ccfgovr, or is in recovery
-        logger.warning(f"Could not read ccfgovr overrides: {e}")
-        return ""
+def _ccfgovr_chips(asic_id, board_name):
+    """Every chip a test may have written an override to"""
+    count = _expected_chip_count(board_name)
+    return list(range(count)) if count is not None and count > 1 else [asic_id]
 
 
 @pytest.fixture(scope="session", autouse=True)
 def teardown(asic_id, board_name):
     """
     ccfgovr overrides survive tt-flash and resets, so one left behind would
-    change every later test on this card, including in later CI jobs. Clear
-    any found at the start of the session, and fail the session if the
-    tests leave one behind.
+    change every later test on this board, including in later CI jobs. Clear
+    any found in either bank of any chip at the start of the session, and
+    fail the session if the tests leave one behind or a chip can no longer
+    be checked.
     """
-    leftover = _leftover_ccfgovr(asic_id)
-    if leftover:
-        logger.warning(f"Clearing ccfgovr overrides left by an earlier run: {leftover}")
-        if ccfgovr_utils.bh_mod_write(asic_id, board_name, "res", "--all") != 0:
-            logger.error("Failed to clear leftover ccfgovr overrides")
+    chips = _ccfgovr_chips(asic_id, board_name)
+
+    found, unreadable = ccfgovr_utils.find_overrides(chips, both_banks=True)
+    if unreadable:
+        # The card runs older firmware without ccfgovr, or is in recovery
+        logger.warning(f"Could not read ccfgovr overrides: {unreadable}")
+    if found:
+        logger.warning(f"Clearing ccfgovr overrides left by an earlier run: {found}")
+        left = ccfgovr_utils.clear_overrides(chips, board_name)
+        if left:
+            logger.error(f"Failed to clear leftover ccfgovr overrides: {left}")
 
     yield
 
-    leftover = _leftover_ccfgovr(asic_id)
-    if leftover:
-        ccfgovr_utils.bh_mod_write(asic_id, board_name, "res", "--all")
-        pytest.fail(f"Tests left ccfgovr overrides set on the card: {leftover}")
+    found, unreadable = ccfgovr_utils.find_overrides(chips, both_banks=True)
+    if not found and not unreadable:
+        return
+    left = ccfgovr_utils.clear_overrides(chips, board_name)
+    pytest.fail(
+        f"Tests left ccfgovr overrides set: {found}, unreadable chips: {unreadable}, "
+        f"still set after clearing: {left or 'none'}"
+    )
 
 
 @pytest.fixture()
