@@ -22,11 +22,8 @@
 
 #define DT_DRV_COMPAT snps_designware_dma_arc_hs
 
-#ifdef CONFIG_DMA_64BIT
-#define dma_addr_t uint64_t
-#else
-#define dma_addr_t uint32_t
-#endif
+/* The driver never programs DMA_C_SRC_HI_AUX or DMA_C_DST_HI_AUX */
+BUILD_ASSERT(!IS_ENABLED(CONFIG_DMA_64BIT), "64-bit DMA addresses are not supported");
 
 #define DMA_AUX_BASE           (0xd00)
 #define DMA_C_CTRL_AUX         (0xd00 + 0x0)
@@ -183,11 +180,18 @@ static uint32_t dma_arc_hs_get_done_hw(uint32_t handle)
 }
 #endif /* !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts) */
 
+static bool dma_arc_hs_is_chained(const struct dma_config *config)
+{
+	return config->source_chaining_en || config->dest_chaining_en;
+}
+
 static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct dma_config *config)
 {
 	const struct arc_dma_config *dev_config = dev->config;
 	struct arc_dma_data *data = dev->data;
+	const struct dma_block_config *block;
 	struct arc_dma_channel *chan;
+	k_spinlock_key_t key;
 
 	if (channel >= dev_config->channels) {
 		LOG_ERR("Invalid channel %u", channel);
@@ -220,30 +224,45 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 		return -EINVAL;
 	}
 
-	K_SPINLOCK(&data->lock) {
-		chan = &data->channels[channel];
-
-		/* Implicit channel allocation - allocate if not already allocated */
-		if (chan->state == ARC_DMA_FREE) {
-			/* Update atomic bitmap for consistency with DMA framework */
-			atomic_set_bit(data->channels_atomic, channel);
-			LOG_DBG("Implicitly allocated channel %u", channel);
-		} else {
-			LOG_DBG("Channel %u already allocated", channel);
-		}
-
-		chan->config = *config;
-		chan->callback = config->dma_callback;
-		chan->callback_arg = config->user_data;
-		chan->state = ARC_DMA_PREPARED;
-
-		/* Make a copy of the first block configuration */
-		if (config->head_block) {
-			chan->block_config = *config->head_block;
-			/* Update the config to point to our copy */
-			chan->config.head_block = &chan->block_config;
-		}
+	if (dma_arc_hs_is_chained(config) && config->linked_channel >= dev_config->channels) {
+		LOG_ERR("Invalid linked channel %u", config->linked_channel);
+		return -EINVAL;
 	}
+
+	block = config->head_block;
+	for (uint32_t i = 0; i < config->block_count && block != NULL; i++) {
+		if (block->block_size == 0 || block->block_size > dev_config->max_block_size) {
+			LOG_ERR("Block %u: invalid size %u", i, block->block_size);
+			return -EINVAL;
+		}
+		block = block->next_block;
+	}
+
+	key = k_spin_lock(&data->lock);
+	chan = &data->channels[channel];
+
+	if (chan->state == ARC_DMA_ACTIVE) {
+		k_spin_unlock(&data->lock, key);
+		LOG_ERR("Channel %u is active", channel);
+		return -EBUSY;
+	}
+
+	/* Implicit channel allocation - allocate if not already allocated */
+	if (chan->state == ARC_DMA_FREE) {
+		/* Update atomic bitmap for consistency with DMA framework */
+		atomic_set_bit(data->channels_atomic, channel);
+		LOG_DBG("Implicitly allocated channel %u", channel);
+	}
+
+	chan->config = *config;
+	chan->callback = config->dma_callback;
+	chan->callback_arg = config->user_data;
+	/* Keep a copy of the first block, the caller's may not outlive this call */
+	chan->block_config = *config->head_block;
+	chan->config.head_block = &chan->block_config;
+	chan->state = ARC_DMA_PREPARED;
+
+	k_spin_unlock(&data->lock, key);
 
 	LOG_DBG("Configured channel %u", channel);
 	return 0;
@@ -267,8 +286,11 @@ static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
 
 	data_key = k_spin_lock(&data->lock);
 
-	/* Mark all channels in the linking chain as PREPARED, similar to dma_emul */
-	while (true) {
+	/*
+	 * Every channel in the linking chain must be allocated. Links may form a cycle, so visit
+	 * at most as many channels as there are.
+	 */
+	for (uint32_t i = 0; i < dev_config->channels; i++) {
 		chan = &data->channels[current_channel];
 
 		if (chan->state == ARC_DMA_FREE) {
@@ -277,13 +299,13 @@ static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
 			return -EINVAL;
 		}
 
-		if (chan->config.source_chaining_en || chan->config.dest_chaining_en) {
-			LOG_DBG("Channel %u linked to channel %u", current_channel,
-				chan->config.linked_channel);
-			current_channel = chan->config.linked_channel;
-		} else {
+		if (!dma_arc_hs_is_chained(&chan->config)) {
 			break;
 		}
+
+		LOG_DBG("Channel %u linked to channel %u", current_channel,
+			chan->config.linked_channel);
+		current_channel = chan->config.linked_channel;
 	}
 
 	/* Reset to starting channel and perform the actual start */
@@ -399,29 +421,25 @@ static size_t dma_arc_hs_calc_linked_transfer_size(struct arc_dma_channel *chan,
 						   struct dma_block_config *block,
 						   uint32_t burst_len)
 {
-	size_t transfer_size;
-
+	/* Both source and dest chaining: full block */
 	if (chan->config.source_chaining_en && chan->config.dest_chaining_en) {
-		/* Both source and dest chaining: full block */
-		transfer_size = block->block_size;
-	} else if (chan->config.source_chaining_en) {
-		/* Source (minor) chaining: all but last burst */
-		/* Minor loops trigger on all but the last loop */
-		uint32_t num_bursts = block->block_size / burst_len;
-
-		transfer_size = (num_bursts - 1) * burst_len;
-		if (!transfer_size) {
-			transfer_size = burst_len;
-		}
-	} else if (chan->config.dest_chaining_en) {
-		/* Dest (major) chaining: transfer one burst */
-		transfer_size = (block->block_size < burst_len) ? block->block_size : burst_len;
-	} else {
-		/* No chaining - default to one burst */
-		transfer_size = (block->block_size < burst_len) ? block->block_size : burst_len;
+		return block->block_size;
 	}
 
-	return transfer_size;
+	/* The block is a single burst, or no burst length was given */
+	if (burst_len == 0 || block->block_size <= burst_len) {
+		return block->block_size;
+	}
+
+	/* Source (minor) chaining: minor loops trigger on all but the last burst */
+	if (chan->config.source_chaining_en) {
+		uint32_t num_bursts = block->block_size / burst_len;
+
+		return MAX(num_bursts - 1, 1) * burst_len;
+	}
+
+	/* Dest (major) chaining: one burst */
+	return burst_len;
 }
 
 static void dma_arc_hs_trigger_linked_channel(const struct device *dev, struct arc_dma_data *data,
@@ -446,8 +464,8 @@ static void dma_arc_hs_trigger_linked_channel(const struct device *dev, struct a
 	/* Grab everything we need from the linked channel while protected */
 	struct dma_block_config *block = linked_chan->config.head_block;
 	uint32_t burst_len = linked_chan->config.source_burst_length;
-	dma_addr_t src_addr = block->source_address;
-	dma_addr_t dst_addr = block->dest_address;
+	uint32_t src_addr = block->source_address;
+	uint32_t dst_addr = block->dest_address;
 
 	k_spin_unlock(&data->lock, data_key);
 
@@ -674,8 +692,8 @@ int dma_arc_hs_transfer(const struct device *dev, uint32_t channel, const void *
 		size_t block_len = (remaining > max_block_size) ? max_block_size : remaining;
 
 		memset(&blocks[i], 0, sizeof(struct dma_block_config));
-		blocks[i].source_address = (dma_addr_t)src_addr;
-		blocks[i].dest_address = (dma_addr_t)dst_addr;
+		blocks[i].source_address = src_addr;
+		blocks[i].dest_address = dst_addr;
 		blocks[i].block_size = block_len;
 		blocks[i].next_block = (i < num_blocks - 1) ? &blocks[i + 1] : NULL;
 
