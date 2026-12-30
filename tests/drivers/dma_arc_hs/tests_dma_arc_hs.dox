@@ -1,0 +1,11 @@
+/**
+
+@brief ARC HS DMA
+@defgroup tests_dma_arc_hs ARC HS DMA
+@ingroup tests_drivers
+@details
+The ARC HS DMA driver, run against a model of the DMA registers. The tests check how transfers are queued, completed, linked and rejected, with an interrupt and by polling.
+@{
+@}
+
+*/

@@ -1,0 +1,16 @@
+/*
+ * Copyright (c) 2026 Tenstorrent AI ULC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	arc_dma: arc-dma {
+		compatible = "snps,designware-dma-arc-hs";
+		#dma-cells = <1>;
+		dma-channels = <4>;
+		/* Enough for handles in more than one group of 32 done bits */
+		dma-descriptors = <40>;
+		dma-max-block-size = <256>;
+		status = "okay";
+	};
+};

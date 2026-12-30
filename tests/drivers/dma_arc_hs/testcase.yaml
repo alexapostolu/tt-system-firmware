@@ -1,0 +1,10 @@
+common:
+  tags:
+    - dma
+  platform_allow:
+    - native_sim
+tests:
+  drivers.dma_arc_hs.interrupts:
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=interrupts.overlay
+  drivers.dma_arc_hs.polling: {}

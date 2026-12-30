@@ -1,0 +1,18 @@
+/*
+ * Copyright (c) 2026 Tenstorrent AI ULC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	test_intc: interrupt-controller@f0000000 {
+		compatible = "vnd,intc";
+		reg = <0xf0000000 0x1000>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+};
+
+&arc_dma {
+	interrupt-parent = <&test_intc>;
+	interrupts = <21 1>;
+};
