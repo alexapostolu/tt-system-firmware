@@ -78,8 +78,7 @@ struct arc_dma_channel {
 	struct dma_config config;
 	struct dma_block_config block_config; /* Copy of first block config */
 	uint32_t handle;
-	uint32_t block_count;      /* Total number of blocks */
-	struct k_spinlock hw_lock; /* Per-channel hardware access lock */
+	uint32_t block_count; /* Total number of blocks */
 };
 
 struct arc_dma_config {
@@ -97,6 +96,11 @@ struct arc_dma_data {
 	/* Array of channels - will point to instance-specific array */
 	struct arc_dma_channel *channels;
 	atomic_t channels_atomic[ARC_DMA_ATOMIC_WORDS];
+	/*
+	 * Protects the channels and the client registers. All channels share one set of client
+	 * registers, so selecting a channel, queueing blocks and reading back the handle must
+	 * not be interleaved with another channel.
+	 */
 	struct k_spinlock lock;
 	/* Static block array for splitting large transfers - sized by max descriptors */
 	struct dma_block_config *transfer_blocks;
@@ -250,7 +254,7 @@ static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
 	uint32_t attr;
 	uint32_t block_idx = 0;
 	uint32_t current_channel = channel;
-	k_spinlock_key_t data_key, hw_key;
+	k_spinlock_key_t data_key;
 
 	if (channel >= dev_config->channels) {
 		LOG_ERR("Invalid channel %u", channel);
@@ -305,9 +309,6 @@ static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
 		attr = ARC_DMA_SET_DONE_ATTR | ARC_DMA_NP_ATTR;
 	}
 
-	/* Lock hardware access for this channel */
-	hw_key = k_spin_lock(&chan->hw_lock);
-
 	/* Queue all blocks in the scatter-gather list */
 	LOG_DBG("Starting %u block(s) on channel %u", chan->config.block_count, current_channel);
 
@@ -340,7 +341,6 @@ static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
 	LOG_DBG("HW transfer started: ch=%u, last_handle=%u, blocks=%u", current_channel,
 		chan->handle, chan->block_count);
 
-	k_spin_unlock(&chan->hw_lock, hw_key);
 	k_spin_unlock(&data->lock, data_key);
 
 	/* Schedule completion work for polling mode if interrupts are not available */
@@ -357,7 +357,7 @@ static int dma_arc_hs_stop(const struct device *dev, uint32_t channel)
 	const struct arc_dma_config *dev_config = dev->config;
 	struct arc_dma_data *data = dev->data;
 	struct arc_dma_channel *chan;
-	k_spinlock_key_t data_key, hw_key;
+	k_spinlock_key_t data_key;
 
 	if (channel >= dev_config->channels) {
 		LOG_ERR("Invalid channel %u", channel);
@@ -378,12 +378,9 @@ static int dma_arc_hs_stop(const struct device *dev, uint32_t channel)
 		return 0;
 	}
 
-	/* Lock hardware access for this channel */
-	hw_key = k_spin_lock(&chan->hw_lock);
 	chan->state = ARC_DMA_IDLE;
 	dma_arc_hs_clear_done_hw(chan->handle);
 
-	k_spin_unlock(&chan->hw_lock, hw_key);
 	k_spin_unlock(&data->lock, data_key);
 
 	LOG_DBG("Stopped DMA transfer on channel %u", channel);
@@ -419,12 +416,11 @@ static void dma_arc_hs_trigger_linked_channel(const struct device *dev, struct a
 					      struct arc_dma_channel *triggering_chan,
 					      uint32_t linked_ch_id)
 {
-	k_spinlock_key_t data_key, linked_hw_key;
+	k_spinlock_key_t data_key;
 	struct arc_dma_channel *linked_chan;
 
 	LOG_DBG("Channel linking: trying to trigger channel %u", linked_ch_id);
 
-	/* Re-acquire global lock only to safely read the linked channel state */
 	data_key = k_spin_lock(&data->lock);
 	linked_chan = &data->channels[linked_ch_id];
 
@@ -434,16 +430,10 @@ static void dma_arc_hs_trigger_linked_channel(const struct device *dev, struct a
 		return;
 	}
 
-	/* Grab everything we need from the linked channel while protected */
 	struct dma_block_config *block = linked_chan->config.head_block;
 	uint32_t burst_len = linked_chan->config.source_burst_length;
 	uint32_t src_addr = block->source_address;
 	uint32_t dst_addr = block->dest_address;
-
-	k_spin_unlock(&data->lock, data_key);
-
-	/* Now safely start the linked transfer under its own hw_lock */
-	linked_hw_key = k_spin_lock(&linked_chan->hw_lock);
 
 	size_t transfer_size =
 		dma_arc_hs_calc_linked_transfer_size(triggering_chan, block, burst_len);
@@ -466,7 +456,7 @@ static void dma_arc_hs_trigger_linked_channel(const struct device *dev, struct a
 
 	LOG_DBG("Linked channel %u started (size %zu)", linked_ch_id, transfer_size);
 
-	k_spin_unlock(&linked_chan->hw_lock, linked_hw_key);
+	k_spin_unlock(&data->lock, data_key);
 }
 
 #if !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts)
@@ -474,12 +464,11 @@ static int dma_arc_hs_status_poll(const struct device *dev, struct arc_dma_chann
 				  struct dma_status *stat)
 {
 	struct arc_dma_data *data = dev->data;
-	k_spinlock_key_t data_key, hw_key;
+	k_spinlock_key_t data_key;
 
 	data_key = k_spin_lock(&data->lock);
 	uint32_t channel = chan - data->channels;
 
-	hw_key = k_spin_lock(&chan->hw_lock);
 	bool done = dma_arc_hs_get_done_hw(chan->handle);
 
 	if (!done) {
@@ -488,7 +477,6 @@ static int dma_arc_hs_status_poll(const struct device *dev, struct arc_dma_chann
 		if (chan->config.head_block) {
 			stat->pending_length = chan->config.head_block->block_size;
 		}
-		k_spin_unlock(&chan->hw_lock, hw_key);
 		k_spin_unlock(&data->lock, data_key);
 	} else {
 		/* Capture values while holding lock */
@@ -504,9 +492,8 @@ static int dma_arc_hs_status_poll(const struct device *dev, struct arc_dma_chann
 		dma_arc_hs_clear_done_hw(chan->handle);
 		chan->state = ARC_DMA_IDLE;
 
-		k_spin_unlock(&chan->hw_lock, hw_key);
 		k_spin_unlock(&data->lock, data_key);
-		/* hw_lock released – safe to call user callback */
+		/* Lock released – safe to call user callback */
 
 		if (callback != NULL) {
 			callback(dev, callback_arg, channel, 0);
@@ -727,7 +714,7 @@ static void dma_arc_hs_check_completion(const struct device *dev, uint32_t chann
 	bool trigger_linked = false;
 	uint32_t linked_ch = 0U;
 	dma_callback_t callback;
-	k_spinlock_key_t data_key, hw_key;
+	k_spinlock_key_t data_key;
 
 	data_key = k_spin_lock(&data->lock);
 	chan = &data->channels[channel];
@@ -747,23 +734,12 @@ static void dma_arc_hs_check_completion(const struct device *dev, uint32_t chann
 		linked_ch = chan->config.linked_channel;
 	}
 
-	k_spin_unlock(&data->lock, data_key);
-
-	/* Lock hardware access for this channel */
-	hw_key = k_spin_lock(&chan->hw_lock);
-
-	/* Re-check state after acquiring hw_lock in case channel was stopped concurrently */
-	if (chan->state != ARC_DMA_ACTIVE) {
-		k_spin_unlock(&chan->hw_lock, hw_key);
-		return;
-	}
-
 	/* Check hardware status directly */
 	bool done = dma_arc_hs_get_done_hw(handle);
 
 	if (!done) {
 		/* Transfer still running */
-		k_spin_unlock(&chan->hw_lock, hw_key);
+		k_spin_unlock(&data->lock, data_key);
 		return;
 	}
 
@@ -772,9 +748,9 @@ static void dma_arc_hs_check_completion(const struct device *dev, uint32_t chann
 	dma_arc_hs_clear_done_hw(handle);
 	chan->state = ARC_DMA_IDLE;
 
-	k_spin_unlock(&chan->hw_lock, hw_key);
+	k_spin_unlock(&data->lock, data_key);
 
-	/* chan->hw_lock released – safe to call user callback */
+	/* Lock released – safe to call user callback */
 	if (callback) {
 		callback(dev, callback_arg, channel, 0);
 	}
@@ -936,7 +912,6 @@ static int dma_arc_hs_init(const struct device *dev)
 		data->channels[i].callback = NULL;
 		data->channels[i].callback_arg = NULL;
 		data->channels[i].block_count = 0;
-		/* Spinlocks are zero-initialized by default in Zephyr */
 	}
 
 	/* Clear all pending DMA done status bits*/
