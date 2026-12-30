@@ -60,7 +60,19 @@ BUILD_ASSERT(!IS_ENABLED(CONFIG_DMA_64BIT), "64-bit DMA addresses are not suppor
 
 #define ARC_DMA_MAX_CHANNELS    16
 #define ARC_DMA_MAX_DESCRIPTORS 256
-#define ARC_DMA_ATOMIC_WORDS    ATOMIC_BITMAP_SIZE(ARC_DMA_MAX_CHANNELS)
+
+/* The registers are at a fixed place in the auxiliary address space, so there is one instance */
+BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) == 1);
+BUILD_ASSERT(DT_INST_PROP(0, dma_channels) <= ARC_DMA_MAX_CHANNELS);
+BUILD_ASSERT(DT_INST_PROP(0, dma_descriptors) <= ARC_DMA_MAX_DESCRIPTORS);
+
+/* Without an interrupt, a work item polls for completion */
+#define ARC_DMA_HAS_IRQ       DT_INST_NODE_HAS_PROP(0, interrupts)
+#define ARC_DMA_POLL_INTERVAL K_MSEC(1)
+
+/* Attributes of every transfer */
+#define ARC_DMA_ATTR                                                                               \
+	(ARC_DMA_NP_ATTR | (ARC_DMA_HAS_IRQ ? ARC_DMA_INT_EN_ATTR : ARC_DMA_SET_DONE_ATTR))
 
 LOG_MODULE_REGISTER(dma_arc, CONFIG_DMA_LOG_LEVEL);
 
@@ -73,12 +85,9 @@ enum arc_dma_channel_state {
 
 struct arc_dma_channel {
 	enum arc_dma_channel_state state;
-	dma_callback_t callback;
-	void *callback_arg;
 	struct dma_config config;
 	struct dma_block_config block_config; /* Copy of first block config */
-	uint32_t handle;
-	uint32_t block_count; /* Total number of blocks */
+	uint32_t handle;                      /* Last block of the active transfer */
 };
 
 struct arc_dma_config {
@@ -86,16 +95,11 @@ struct arc_dma_config {
 	uint32_t descriptors;
 	uint32_t max_block_size;
 	uint32_t buffer_address_alignment;
-	bool interrupts_available;
-	void (*irq_config)(void);
 };
 
-/* We'll define per-instance data structures with the actual channel count */
 struct arc_dma_data {
-	struct dma_context dma_ctx;
-	/* Array of channels - will point to instance-specific array */
+	struct dma_context dma_ctx; /* Must be first */
 	struct arc_dma_channel *channels;
-	atomic_t channels_atomic[ARC_DMA_ATOMIC_WORDS];
 	/*
 	 * Protects the channels and the client registers. All channels share one set of client
 	 * registers, so selecting a channel, queueing blocks and reading back the handle must
@@ -104,9 +108,7 @@ struct arc_dma_data {
 	struct k_spinlock lock;
 	/* Static block array for splitting large transfers - sized by max descriptors */
 	struct dma_block_config *transfer_blocks;
-	/* Polling support - only used when interrupts are not available */
-	struct k_work_delayable completion_work;
-	const struct device *dev;
+	struct k_work_delayable completion_work; /* Only used without an interrupt */
 };
 
 static void dma_arc_hs_config_hw(void)
@@ -125,25 +127,13 @@ static void dma_arc_hs_init_channel_hw(uint32_t dma_ch, uint32_t base, uint32_t 
 	z_arc_v2_aux_reg_write(DMA_S_STATC_AUX(dma_ch), 0x1); /* Enable dma_ch */
 }
 
-/* Queue a transfer on the currently selected channel */
-static void dma_arc_hs_next_hw(const void *p_src, void *p_dst, uint32_t len, uint32_t attr)
+/* Queue a block on the channel selected by DMA_C_CHAN_AUX. Writing the length starts it. */
+static void dma_arc_hs_push_hw(uint32_t src, uint32_t dst, uint32_t len)
 {
-	z_arc_v2_aux_reg_write(DMA_C_SRC_AUX, (uint32_t)p_src);
-	z_arc_v2_aux_reg_write(DMA_C_DST_AUX, (uint32_t)p_dst);
-	z_arc_v2_aux_reg_write(DMA_C_ATTR_AUX, attr);
+	z_arc_v2_aux_reg_write(DMA_C_SRC_AUX, src);
+	z_arc_v2_aux_reg_write(DMA_C_DST_AUX, dst);
+	z_arc_v2_aux_reg_write(DMA_C_ATTR_AUX, ARC_DMA_ATTR);
 	z_arc_v2_aux_reg_write(DMA_C_LEN_AUX, len);
-}
-
-static void dma_arc_hs_start_hw(uint32_t dma_ch, const void *p_src, void *p_dst, uint32_t len,
-				uint32_t attr)
-{
-	z_arc_v2_aux_reg_write(DMA_C_CHAN_AUX, dma_ch);
-	dma_arc_hs_next_hw(p_src, p_dst, len, attr);
-}
-
-static uint32_t dma_arc_hs_get_handle_hw(void)
-{
-	return z_arc_v2_aux_reg_read(DMA_C_HANDLE_AUX);
 }
 
 static void dma_arc_hs_clear_done_hw(uint32_t handle)
@@ -152,13 +142,11 @@ static void dma_arc_hs_clear_done_hw(uint32_t handle)
 			       DMA_ARC_HS_BITMASK(handle));
 }
 
-#if !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts)
 static bool dma_arc_hs_get_done_hw(uint32_t handle)
 {
 	return z_arc_v2_aux_reg_read(DMA_S_DONESTATD_AUX(DMA_ARC_HS_GET_GROUP(handle))) &
 	       DMA_ARC_HS_BITMASK(handle);
 }
-#endif /* !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts) */
 
 static bool dma_arc_hs_is_chained(const struct dma_config *config)
 {
@@ -227,13 +215,11 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 	/* Implicit channel allocation - allocate if not already allocated */
 	if (chan->state == ARC_DMA_FREE) {
 		/* Update atomic bitmap for consistency with DMA framework */
-		atomic_set_bit(data->channels_atomic, channel);
+		atomic_set_bit(data->dma_ctx.atomic, channel);
 		LOG_DBG("Implicitly allocated channel %u", channel);
 	}
 
 	chan->config = *config;
-	chan->callback = config->dma_callback;
-	chan->callback_arg = config->user_data;
 	/* Keep a copy of the first block, the caller's may not outlive this call */
 	chan->block_config = *config->head_block;
 	chan->config.head_block = &chan->block_config;
@@ -245,34 +231,45 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 	return 0;
 }
 
-static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
+/* Queue up to count blocks on a channel and mark it active. The caller holds the lock. */
+static void dma_arc_hs_submit(const struct device *dev, uint32_t channel,
+			      const struct dma_block_config *block, uint32_t count)
+{
+	struct arc_dma_data *data = dev->data;
+	struct arc_dma_channel *chan = &data->channels[channel];
+
+	z_arc_v2_aux_reg_write(DMA_C_CHAN_AUX, channel);
+
+	for (uint32_t i = 0; i < count && block != NULL; i++) {
+		LOG_DBG("Channel %u block %u: src=0x%x, dst=0x%x, size=%u", channel, i,
+			block->source_address, block->dest_address, block->block_size);
+		dma_arc_hs_push_hw(block->source_address, block->dest_address, block->block_size);
+		block = block->next_block;
+	}
+
+	/* Blocks complete in order, so the transfer is done when the last block is */
+	chan->handle = z_arc_v2_aux_reg_read(DMA_C_HANDLE_AUX);
+	chan->state = ARC_DMA_ACTIVE;
+
+	if (!ARC_DMA_HAS_IRQ) {
+		k_work_schedule(&data->completion_work, ARC_DMA_POLL_INTERVAL);
+	}
+}
+
+/*
+ * Check that a channel, and every channel it links to, is allocated. Links may form a cycle, so
+ * visit at most as many channels as there are. The caller holds the lock.
+ */
+static int dma_arc_hs_check_chain(const struct device *dev, uint32_t channel)
 {
 	const struct arc_dma_config *dev_config = dev->config;
 	struct arc_dma_data *data = dev->data;
-	struct arc_dma_channel *chan;
-	struct dma_block_config *block;
-	uint32_t attr;
-	uint32_t block_idx = 0;
-	uint32_t current_channel = channel;
-	k_spinlock_key_t data_key;
 
-	if (channel >= dev_config->channels) {
-		LOG_ERR("Invalid channel %u", channel);
-		return -EINVAL;
-	}
-
-	data_key = k_spin_lock(&data->lock);
-
-	/*
-	 * Every channel in the linking chain must be allocated. Links may form a cycle, so visit
-	 * at most as many channels as there are.
-	 */
 	for (uint32_t i = 0; i < dev_config->channels; i++) {
-		chan = &data->channels[current_channel];
+		const struct arc_dma_channel *chan = &data->channels[channel];
 
 		if (chan->state == ARC_DMA_FREE) {
-			LOG_ERR("Channel %u not allocated", current_channel);
-			k_spin_unlock(&data->lock, data_key);
+			LOG_ERR("Channel %u not allocated", channel);
 			return -EINVAL;
 		}
 
@@ -280,75 +277,43 @@ static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
 			break;
 		}
 
-		LOG_DBG("Channel %u linked to channel %u", current_channel,
-			chan->config.linked_channel);
-		current_channel = chan->config.linked_channel;
+		channel = chan->config.linked_channel;
 	}
 
-	/* Reset to starting channel and perform the actual start */
-	current_channel = channel;
-	chan = &data->channels[current_channel];
+	return 0;
+}
 
-	if (chan->state == ARC_DMA_ACTIVE) {
-		LOG_WRN("Channel %u already active", current_channel);
-		k_spin_unlock(&data->lock, data_key);
-		return 0;
-	}
+static int dma_arc_hs_start(const struct device *dev, uint32_t channel)
+{
+	const struct arc_dma_config *dev_config = dev->config;
+	struct arc_dma_data *data = dev->data;
+	struct arc_dma_channel *chan;
+	k_spinlock_key_t key;
+	int ret;
 
-	block = chan->config.head_block;
-	if (!block) {
-		LOG_ERR("No block configuration for channel %u", current_channel);
-		k_spin_unlock(&data->lock, data_key);
+	if (channel >= dev_config->channels) {
+		LOG_ERR("Invalid channel %u", channel);
 		return -EINVAL;
 	}
 
-	/* Select attribute based on interrupt availability */
-	if (dev_config->interrupts_available) {
-		attr = ARC_DMA_INT_EN_ATTR | ARC_DMA_NP_ATTR;
-	} else {
-		attr = ARC_DMA_SET_DONE_ATTR | ARC_DMA_NP_ATTR;
+	key = k_spin_lock(&data->lock);
+	chan = &data->channels[channel];
+
+	ret = dma_arc_hs_check_chain(dev, channel);
+	if (ret < 0) {
+		k_spin_unlock(&data->lock, key);
+		return ret;
 	}
 
-	/* Queue all blocks in the scatter-gather list */
-	LOG_DBG("Starting %u block(s) on channel %u", chan->config.block_count, current_channel);
-
-	/* Start first block */
-	LOG_DBG("Block %u: src=0x%x, dst=0x%x, size=%u", block_idx, (uint32_t)block->source_address,
-		(uint32_t)block->dest_address, block->block_size);
-
-	dma_arc_hs_start_hw(current_channel, (const void *)block->source_address,
-			    (void *)block->dest_address, block->block_size, attr);
-	block_idx++;
-	block = block->next_block;
-
-	/* Queue remaining blocks using dma_next (channel already selected) */
-	while (block != NULL && block_idx < chan->config.block_count) {
-		LOG_DBG("Block %u: src=0x%x, dst=0x%x, size=%u", block_idx,
-			(uint32_t)block->source_address, (uint32_t)block->dest_address,
-			block->block_size);
-
-		dma_arc_hs_next_hw((const void *)block->source_address, (void *)block->dest_address,
-				   block->block_size, attr);
-		block_idx++;
-		block = block->next_block;
+	if (chan->state == ARC_DMA_ACTIVE) {
+		k_spin_unlock(&data->lock, key);
+		LOG_WRN("Channel %u already active", channel);
+		return 0;
 	}
 
-	/* Get handle for the last block - when it completes, all blocks are done */
-	chan->handle = dma_arc_hs_get_handle_hw();
-	chan->state = ARC_DMA_ACTIVE;
-	chan->block_count = chan->config.block_count;
+	dma_arc_hs_submit(dev, channel, chan->config.head_block, chan->config.block_count);
+	k_spin_unlock(&data->lock, key);
 
-	LOG_DBG("HW transfer started: ch=%u, last_handle=%u, blocks=%u", current_channel,
-		chan->handle, chan->block_count);
-
-	k_spin_unlock(&data->lock, data_key);
-
-	/* Schedule completion work for polling mode if interrupts are not available */
-	if (!dev_config->interrupts_available) {
-		k_work_schedule(&data->completion_work, K_MSEC(1));
-	}
-
-	LOG_DBG("Started DMA transfer on channel %u, handle %u", current_channel, chan->handle);
 	return 0;
 }
 
@@ -357,166 +322,144 @@ static int dma_arc_hs_stop(const struct device *dev, uint32_t channel)
 	const struct arc_dma_config *dev_config = dev->config;
 	struct arc_dma_data *data = dev->data;
 	struct arc_dma_channel *chan;
-	k_spinlock_key_t data_key;
+	k_spinlock_key_t key;
+	int ret = 0;
 
 	if (channel >= dev_config->channels) {
 		LOG_ERR("Invalid channel %u", channel);
 		return -EINVAL;
 	}
 
-	data_key = k_spin_lock(&data->lock);
+	key = k_spin_lock(&data->lock);
 	chan = &data->channels[channel];
 
 	if (chan->state == ARC_DMA_FREE) {
 		LOG_ERR("Channel %u not allocated", channel);
-		k_spin_unlock(&data->lock, data_key);
-		return -EINVAL;
+		ret = -EINVAL;
+	} else if (chan->state == ARC_DMA_ACTIVE) {
+		/*
+		 * TODO: This only stops tracking the transfer. The hardware is not told to abort,
+		 * so blocks that are already queued may still be written to the destination.
+		 */
+		chan->state = ARC_DMA_IDLE;
+		dma_arc_hs_clear_done_hw(chan->handle);
 	}
 
-	if (chan->state != ARC_DMA_ACTIVE) {
-		k_spin_unlock(&data->lock, data_key);
-		return 0;
-	}
-
-	chan->state = ARC_DMA_IDLE;
-	dma_arc_hs_clear_done_hw(chan->handle);
-
-	k_spin_unlock(&data->lock, data_key);
-
-	LOG_DBG("Stopped DMA transfer on channel %u", channel);
-	return 0;
+	k_spin_unlock(&data->lock, key);
+	return ret;
 }
 
-static size_t dma_arc_hs_calc_linked_transfer_size(struct arc_dma_channel *chan,
-						   struct dma_block_config *block,
-						   uint32_t burst_len)
+/* Number of bytes of its first block that a linked channel transfers when it is triggered */
+static uint32_t dma_arc_hs_linked_transfer_size(const struct dma_config *trigger,
+						uint32_t block_size, uint32_t burst_len)
 {
 	/* Both source and dest chaining: full block */
-	if (chan->config.source_chaining_en && chan->config.dest_chaining_en) {
-		return block->block_size;
+	if (trigger->source_chaining_en && trigger->dest_chaining_en) {
+		return block_size;
 	}
 
 	/* The block is a single burst, or no burst length was given */
-	if (burst_len == 0 || block->block_size <= burst_len) {
-		return block->block_size;
+	if (burst_len == 0 || block_size <= burst_len) {
+		return block_size;
 	}
 
 	/* Source (minor) chaining: minor loops trigger on all but the last burst */
-	if (chan->config.source_chaining_en) {
-		uint32_t num_bursts = block->block_size / burst_len;
-
-		return MAX(num_bursts - 1, 1) * burst_len;
+	if (trigger->source_chaining_en) {
+		return MAX(block_size / burst_len - 1, 1) * burst_len;
 	}
 
 	/* Dest (major) chaining: one burst */
 	return burst_len;
 }
 
-static void dma_arc_hs_trigger_linked_channel(const struct device *dev, struct arc_dma_data *data,
-					      struct arc_dma_channel *triggering_chan,
-					      uint32_t linked_ch_id)
+/* Start the channel linked to one that completed with the config trigger */
+static void dma_arc_hs_trigger_linked_channel(const struct device *dev,
+					      const struct dma_config *trigger)
 {
-	k_spinlock_key_t data_key;
-	struct arc_dma_channel *linked_chan;
+	struct arc_dma_data *data = dev->data;
+	uint32_t channel = trigger->linked_channel;
+	struct arc_dma_channel *chan = &data->channels[channel];
+	struct dma_block_config block;
+	k_spinlock_key_t key;
 
-	LOG_DBG("Channel linking: trying to trigger channel %u", linked_ch_id);
+	key = k_spin_lock(&data->lock);
 
-	data_key = k_spin_lock(&data->lock);
-	linked_chan = &data->channels[linked_ch_id];
-
-	if (linked_chan->state != ARC_DMA_PREPARED) {
-		k_spin_unlock(&data->lock, data_key);
-		LOG_WRN("Linked channel %u not ready (state=%d)", linked_ch_id, linked_chan->state);
+	if (chan->state != ARC_DMA_PREPARED) {
+		LOG_WRN("Linked channel %u not ready (state=%d)", channel, chan->state);
+		k_spin_unlock(&data->lock, key);
 		return;
 	}
 
-	struct dma_block_config *block = linked_chan->config.head_block;
-	uint32_t burst_len = linked_chan->config.source_burst_length;
-	uint32_t src_addr = block->source_address;
-	uint32_t dst_addr = block->dest_address;
+	block = *chan->config.head_block;
+	block.block_size = dma_arc_hs_linked_transfer_size(trigger, block.block_size,
+							   chan->config.source_burst_length);
+	dma_arc_hs_submit(dev, channel, &block, 1);
 
-	size_t transfer_size =
-		dma_arc_hs_calc_linked_transfer_size(triggering_chan, block, burst_len);
-	const struct arc_dma_config *dev_config = dev->config;
-	uint32_t attr;
-
-	/* Select attribute based on interrupt availability */
-	if (dev_config->interrupts_available) {
-		attr = ARC_DMA_INT_EN_ATTR | ARC_DMA_NP_ATTR;
-	} else {
-		attr = ARC_DMA_SET_DONE_ATTR | ARC_DMA_NP_ATTR;
-	}
-
-	dma_arc_hs_start_hw(linked_ch_id, (const void *)src_addr, (void *)(uintptr_t)dst_addr,
-			    transfer_size, attr);
-
-	linked_chan->handle = dma_arc_hs_get_handle_hw();
-	linked_chan->state = ARC_DMA_ACTIVE;
-	linked_chan->block_count = linked_chan->config.block_count;
-
-	LOG_DBG("Linked channel %u started (size %zu)", linked_ch_id, transfer_size);
-
-	k_spin_unlock(&data->lock, data_key);
+	k_spin_unlock(&data->lock, key);
 }
 
-#if !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts)
-static int dma_arc_hs_status_poll(const struct device *dev, struct arc_dma_channel *chan,
-				  struct dma_status *stat)
+/*
+ * Complete the active transfer on a channel, if handle is its last block: run the callback, then
+ * start the linked channel. Returns whether the handle matched.
+ */
+static bool dma_arc_hs_complete(const struct device *dev, uint32_t channel, uint32_t handle)
 {
 	struct arc_dma_data *data = dev->data;
-	k_spinlock_key_t data_key;
+	struct arc_dma_channel *chan = &data->channels[channel];
+	struct dma_config config;
+	k_spinlock_key_t key;
 
-	data_key = k_spin_lock(&data->lock);
-	uint32_t channel = chan - data->channels;
+	key = k_spin_lock(&data->lock);
 
-	bool done = dma_arc_hs_get_done_hw(chan->handle);
-
-	if (!done) {
-		/* Transfer still in progress */
-		stat->busy = true;
-		if (chan->config.head_block) {
-			stat->pending_length = chan->config.head_block->block_size;
-		}
-		k_spin_unlock(&data->lock, data_key);
-	} else {
-		/* Capture values while holding lock */
-		dma_callback_t callback = chan->callback;
-		const struct arc_dma_config *dev_config = dev->config;
-		void *callback_arg = chan->callback_arg;
-		uint32_t linked_ch = chan->config.linked_channel;
-		bool trigger_linked = (chan->config.source_chaining_en != 0U) ||
-				      (chan->config.dest_chaining_en != 0U);
-
-		/* Transfer completed - update state and call callbacks */
-		LOG_DBG("Channel %u transfer completed", channel);
-		dma_arc_hs_clear_done_hw(chan->handle);
-		chan->state = ARC_DMA_IDLE;
-
-		k_spin_unlock(&data->lock, data_key);
-		/* Lock released – safe to call user callback */
-
-		if (callback != NULL) {
-			callback(dev, callback_arg, channel, 0);
-		}
-
-		/* Trigger linked channel if channel linking is enabled */
-		if (trigger_linked && linked_ch < dev_config->channels) {
-			dma_arc_hs_trigger_linked_channel(dev, data, chan, linked_ch);
-		}
-		stat->busy = false;
+	if (chan->state != ARC_DMA_ACTIVE || chan->handle != handle) {
+		k_spin_unlock(&data->lock, key);
+		return false;
 	}
-	return 0;
+
+	chan->state = ARC_DMA_IDLE;
+	if (!ARC_DMA_HAS_IRQ) {
+		/* The ISR has already cleared it otherwise */
+		dma_arc_hs_clear_done_hw(handle);
+	}
+
+	/* The callback may reconfigure the channel, so keep the config that completed */
+	config = chan->config;
+
+	k_spin_unlock(&data->lock, key);
+
+	if (config.dma_callback != NULL) {
+		config.dma_callback(dev, config.user_data, channel, DMA_STATUS_COMPLETE);
+	}
+
+	if (dma_arc_hs_is_chained(&config)) {
+		dma_arc_hs_trigger_linked_channel(dev, &config);
+	}
+
+	return true;
 }
-#else
-static int dma_arc_hs_status_poll(const struct device *dev, struct arc_dma_channel *chan,
-				  struct dma_status *stat)
+
+/* Complete the transfer on a channel if it is done. Returns whether the channel was active. */
+static bool dma_arc_hs_poll(const struct device *dev, uint32_t channel)
 {
-	ARG_UNUSED(dev);
-	ARG_UNUSED(chan);
-	ARG_UNUSED(stat);
-	return 0;
+	struct arc_dma_data *data = dev->data;
+	struct arc_dma_channel *chan = &data->channels[channel];
+	k_spinlock_key_t key;
+	uint32_t handle;
+	bool active;
+	bool done;
+
+	key = k_spin_lock(&data->lock);
+	handle = chan->handle;
+	active = chan->state == ARC_DMA_ACTIVE;
+	done = active && dma_arc_hs_get_done_hw(handle);
+	k_spin_unlock(&data->lock, key);
+
+	if (done) {
+		(void)dma_arc_hs_complete(dev, channel, handle);
+	}
+
+	return active;
 }
-#endif
 
 static int dma_arc_hs_get_status(const struct device *dev, uint32_t channel,
 				 struct dma_status *stat)
@@ -524,49 +467,30 @@ static int dma_arc_hs_get_status(const struct device *dev, uint32_t channel,
 	const struct arc_dma_config *dev_config = dev->config;
 	struct arc_dma_data *data = dev->data;
 	struct arc_dma_channel *chan;
-	k_spinlock_key_t data_key;
+	k_spinlock_key_t key;
 
-	/* Validate inputs */
 	if (channel >= dev_config->channels || !stat) {
 		return -EINVAL;
 	}
 
-	/* Initialize status structure */
-	stat->pending_length = 0;
-	stat->dir = MEMORY_TO_MEMORY;
-	stat->busy = false;
+	if (!ARC_DMA_HAS_IRQ) {
+		(void)dma_arc_hs_poll(dev, channel);
+	}
 
-	data_key = k_spin_lock(&data->lock);
+	key = k_spin_lock(&data->lock);
 	chan = &data->channels[channel];
 
-	/* Check if channel is allocated */
 	if (chan->state == ARC_DMA_FREE) {
-		k_spin_unlock(&data->lock, data_key);
+		k_spin_unlock(&data->lock, key);
 		return -EINVAL;
 	}
 
-	/* Check if the channel is active */
-	if (chan->state != ARC_DMA_ACTIVE) {
-		k_spin_unlock(&data->lock, data_key);
-		return 0;
-	}
+	stat->dir = MEMORY_TO_MEMORY;
+	stat->busy = chan->state == ARC_DMA_ACTIVE;
+	stat->pending_length = stat->busy ? chan->config.head_block->block_size : 0;
 
-	/*
-	 * Interrupt Mode: Simple busy check.
-	 * The interrupt handler will manage state changes and callbacks.
-	 */
-	if (dev_config->interrupts_available) {
-		stat->busy = true;
-		if (chan->config.head_block) {
-			stat->pending_length = chan->config.head_block->block_size;
-		}
-		k_spin_unlock(&data->lock, data_key);
-		return 0;
-	}
-
-	/* Poll the status of the channel */
-	k_spin_unlock(&data->lock, data_key);
-	return dma_arc_hs_status_poll(dev, chan, stat);
+	k_spin_unlock(&data->lock, key);
+	return 0;
 }
 
 static int dma_arc_hs_get_attribute(const struct device *dev, uint32_t type, uint32_t *value)
@@ -703,152 +627,21 @@ int dma_arc_hs_transfer(const struct device *dev, uint32_t channel, const void *
 	return -ETIMEDOUT;
 }
 
-#if !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts)
-static void dma_arc_hs_check_completion(const struct device *dev, uint32_t channel)
+#if ARC_DMA_HAS_IRQ
+static void dma_arc_hs_isr(const void *arg)
 {
-	struct arc_dma_data *data = dev->data;
-	const struct arc_dma_config *dev_config = dev->config;
-	struct arc_dma_channel *chan;
-	uint32_t handle;
-	void *callback_arg;
-	bool trigger_linked = false;
-	uint32_t linked_ch = 0U;
-	dma_callback_t callback;
-	k_spinlock_key_t data_key;
-
-	data_key = k_spin_lock(&data->lock);
-	chan = &data->channels[channel];
-
-	if (chan->state != ARC_DMA_ACTIVE) {
-		k_spin_unlock(&data->lock, data_key);
-		return;
-	}
-
-	/* Copy the minimal state we need for the rest of the function */
-	handle = chan->handle;
-	callback = chan->callback;
-	callback_arg = chan->callback_arg;
-
-	if ((chan->config.source_chaining_en != 0U) || (chan->config.dest_chaining_en != 0U)) {
-		trigger_linked = true;
-		linked_ch = chan->config.linked_channel;
-	}
-
-	/* Check hardware status directly */
-	bool done = dma_arc_hs_get_done_hw(handle);
-
-	if (!done) {
-		/* Transfer still running */
-		k_spin_unlock(&data->lock, data_key);
-		return;
-	}
-
-	/* Transfer really finished */
-	LOG_DBG("Channel %u transfer completed (handle 0x%x)", channel, handle);
-	dma_arc_hs_clear_done_hw(handle);
-	chan->state = ARC_DMA_IDLE;
-
-	k_spin_unlock(&data->lock, data_key);
-
-	/* Lock released – safe to call user callback */
-	if (callback) {
-		callback(dev, callback_arg, channel, 0);
-	}
-
-	/* Trigger linked channel if channel linking is enabled */
-	if (trigger_linked && linked_ch < dev_config->channels) {
-		dma_arc_hs_trigger_linked_channel(dev, data, chan, linked_ch);
-	}
-}
-
-static void dma_arc_hs_completion_work_handler(struct k_work *work)
-{
-	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct arc_dma_data *data = CONTAINER_OF(dwork, struct arc_dma_data, completion_work);
-	const struct device *dev = data->dev;
-	const struct arc_dma_config *config = dev->config;
-	bool any_active = false;
-	int i;
-
-	/* Check all channels for completion */
-	for (i = 0; i < config->channels; i++) {
-		if (data->channels[i].state == ARC_DMA_ACTIVE) {
-			any_active = true;
-			dma_arc_hs_check_completion(dev, i);
-		}
-	}
-
-	/* Reschedule work if there are still active transfers */
-	if (any_active) {
-		/* Poll every 1ms when transfers are active */
-		k_work_schedule(&data->completion_work, K_MSEC(1));
-	} else {
-		LOG_DBG("No active transfers, work handler idle");
-	}
-}
-#endif /* !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts) */
-
-#if DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts)
-static void dma_arc_hs_process_handle(const struct device *dev, struct arc_dma_data *data,
-				      uint32_t handle)
-{
-	const struct arc_dma_config *config = dev->config;
-
-	/* Find which channel this handle belongs to */
-	for (int ch = 0; ch < config->channels; ch++) {
-		struct arc_dma_channel *chan = &data->channels[ch];
-
-		if (chan->state != ARC_DMA_ACTIVE || chan->handle != handle) {
-			continue;
-		}
-
-		chan->state = ARC_DMA_IDLE;
-
-		/* Dispatch callback */
-		if (chan->callback != NULL) {
-			chan->callback(dev, chan->callback_arg, ch, 0);
-		}
-
-		/* Handle channel linking */
-		if (chan->config.source_chaining_en != 0U || chan->config.dest_chaining_en != 0U) {
-			uint32_t linked_ch = chan->config.linked_channel;
-
-			if (linked_ch < config->channels) {
-				dma_arc_hs_trigger_linked_channel(dev, data, chan, linked_ch);
-			}
-		}
-
-		break;
-	}
-}
-
-static void dma_arc_hs_isr(const struct device *dev)
-{
-	_Static_assert(sizeof(unsigned int) <= sizeof(uint32_t),
-		       "unsigned int must be <= uint32_t to safely pass as handle");
-
-	struct arc_dma_data *data = dev->data;
+	const struct device *dev = arg;
 	const struct arc_dma_config *config = dev->config;
 	uint32_t int_status;
-	uint32_t bits_to_clear = 0;
 
-	while (true) {
-		int_status = z_arc_v2_aux_reg_read(DMA_C_INTSTAT_AUX);
-
-		if (int_status == 0) {
-			break;
-		}
-
-		/* clear the interrupt */
+	while ((int_status = z_arc_v2_aux_reg_read(DMA_C_INTSTAT_AUX)) != 0) {
 		z_arc_v2_aux_reg_write(DMA_C_INTSTAT_CLR_AUX, int_status);
 
-		/* Handle bus error */
 		if ((int_status & DMA_C_INTSTAT_BUS_ERR) != 0) {
 			LOG_ERR("DMA bus error");
 			/* TODO: Implement error handling - abort active channels */
 		}
 
-		/* Handle overflow */
 		if ((int_status & DMA_C_INTSTAT_OVERFLOW) != 0) {
 			LOG_ERR("DMA overflow");
 			/* TODO: Implement overflow handling */
@@ -858,29 +651,44 @@ static void dma_arc_hs_isr(const struct device *dev)
 			break;
 		}
 
-		/* iterate through each DMA group */
 		for (uint32_t group = 0; group < DIV_ROUND_UP(config->descriptors, 32); group++) {
+			uint32_t done = z_arc_v2_aux_reg_read(DMA_S_DONESTATD_AUX(group));
 
-			/* Read current done status for current group */
-			bits_to_clear = z_arc_v2_aux_reg_read(DMA_S_DONESTATD_AUX(group));
+			if (done == 0) {
+				continue;
+			}
 
-			if (bits_to_clear != 0) {
-				/* clear the done status */
-				z_arc_v2_aux_reg_write(DMA_S_DONESTATD_CLR_AUX(group),
-						       bits_to_clear);
-				/* Process all set bits */
-				while (bits_to_clear != 0) {
-					unsigned int bit = find_lsb_set(bits_to_clear) - 1;
-					uint32_t handle = (group * 32) + bit;
+			z_arc_v2_aux_reg_write(DMA_S_DONESTATD_CLR_AUX(group), done);
 
-					dma_arc_hs_process_handle(dev, data, handle);
-					bits_to_clear &= ~(1U << bit);
+			for (; done != 0; done &= done - 1) {
+				uint32_t handle = group * 32 + find_lsb_set(done) - 1;
+
+				/* Only the last block of a transfer matches a channel */
+				for (uint32_t ch = 0; ch < config->channels; ch++) {
+					if (dma_arc_hs_complete(dev, ch, handle)) {
+						break;
+					}
 				}
 			}
 		}
 	}
 }
-#endif /* DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts) */
+#else
+static void dma_arc_hs_completion_work_handler(struct k_work *work)
+{
+	const struct device *dev = DEVICE_DT_INST_GET(0);
+	const struct arc_dma_config *config = dev->config;
+	bool any_active = false;
+
+	for (uint32_t ch = 0; ch < config->channels; ch++) {
+		any_active |= dma_arc_hs_poll(dev, ch);
+	}
+
+	if (any_active) {
+		k_work_schedule(k_work_delayable_from_work(work), ARC_DMA_POLL_INTERVAL);
+	}
+}
+#endif /* ARC_DMA_HAS_IRQ */
 
 static DEVICE_API(dma, dma_arc_hs_api) = {
 	.config = dma_arc_hs_config,
@@ -897,105 +705,55 @@ static DEVICE_API(dma, dma_arc_hs_api) = {
 static int dma_arc_hs_init(const struct device *dev)
 {
 	const struct arc_dma_config *config = dev->config;
-	struct arc_dma_data *data = dev->data;
-	int i;
 
-	LOG_DBG("Initializing ARC DMA with %u channels", config->channels);
-
-	data->dma_ctx.magic = DMA_MAGIC;
-	data->dma_ctx.dma_channels = config->channels;
-	data->dma_ctx.atomic = data->channels_atomic;
-	memset(data->channels_atomic, 0, sizeof(data->channels_atomic));
-
-	for (i = 0; i < config->channels; i++) {
-		data->channels[i].state = ARC_DMA_FREE;
-		data->channels[i].callback = NULL;
-		data->channels[i].callback_arg = NULL;
-		data->channels[i].block_count = 0;
+	/* Clear all pending done bits */
+	for (uint32_t group = 0; group < DIV_ROUND_UP(config->descriptors, 32); group++) {
+		z_arc_v2_aux_reg_write(DMA_S_DONESTATD_CLR_AUX(group), UINT32_MAX);
 	}
 
-	/* Clear all pending DMA done status bits*/
-	uint32_t num_groups = DIV_ROUND_UP(config->descriptors, 32);
-
-	for (uint32_t group = 0; group < num_groups; group++) {
-		z_arc_v2_aux_reg_write(DMA_S_DONESTATD_CLR_AUX(group), 0xFFFFFFFF);
-	}
-
-	/* Disable all channels before reconfiguration*/
-	for (i = 0; i < config->channels; i++) {
-		z_arc_v2_aux_reg_write(DMA_S_STATC_AUX(i), 0x0);
+	/* Disable all channels before reconfiguration */
+	for (uint32_t ch = 0; ch < config->channels; ch++) {
+		z_arc_v2_aux_reg_write(DMA_S_STATC_AUX(ch), 0x0);
 	}
 
 	dma_arc_hs_config_hw();
 
-	for (i = 0; i < config->channels; i++) {
-		dma_arc_hs_init_channel_hw(i, 0, config->descriptors - 1);
+	for (uint32_t ch = 0; ch < config->channels; ch++) {
+		dma_arc_hs_init_channel_hw(ch, 0, config->descriptors - 1);
 	}
 
-	/* Configure and enable interrupt if available */
-	if (config->interrupts_available) {
-		config->irq_config();
-	}
-#if !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts)
-	if (!config->interrupts_available) {
-		/* Initialize polling work for non-interrupt mode */
-		data->dev = dev;
-		k_work_init_delayable(&data->completion_work, dma_arc_hs_completion_work_handler);
-		LOG_DBG("ARC DMA initialized in polling mode (no interrupts)");
-	}
-#endif /* !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts) */
+#if ARC_DMA_HAS_IRQ
+	IRQ_CONNECT(DT_INST_IRQN(0), DT_INST_IRQ(0, priority), dma_arc_hs_isr,
+		    DEVICE_DT_INST_GET(0), 0);
+	irq_enable(DT_INST_IRQN(0));
+#else
+	struct arc_dma_data *data = dev->data;
 
-	LOG_DBG("ARC DMA initialized successfully");
+	k_work_init_delayable(&data->completion_work, dma_arc_hs_completion_work_handler);
+#endif
+
+	LOG_DBG("%u channels, %s mode", config->channels,
+		ARC_DMA_HAS_IRQ ? "interrupt" : "polling");
 	return 0;
 }
 
-#define CONFIGURE_ARC_DMA_IRQ(idx, inst)                                                           \
-	IF_ENABLED(DT_INST_IRQ_HAS_IDX(inst, idx), ( \
-		IRQ_CONNECT(DT_INST_IRQ_BY_IDX(inst, idx, irq), \
-			    DT_INST_IRQ_BY_IDX(inst, idx, priority), \
-			    dma_arc_hs_isr, \
-			    DEVICE_DT_INST_GET(inst), 0); \
-		irq_enable(DT_INST_IRQ_BY_IDX(inst, idx, irq)); \
-	))
+static const struct arc_dma_config arc_dma_config = {
+	.channels = DT_INST_PROP(0, dma_channels),
+	.descriptors = DT_INST_PROP(0, dma_descriptors),
+	.max_block_size = DT_INST_PROP(0, dma_max_block_size),
+	.buffer_address_alignment = DT_INST_PROP(0, buffer_address_alignment),
+};
 
-/* clang-format off */
-#define ARC_DMA_INIT(inst)                                                                         \
-	IF_ENABLED(DT_INST_NODE_HAS_PROP(inst, interrupts),                                        \
-		   (static void arc_dma_irq_config_##inst(void);)) \
-                                                                                                \
-	static const struct arc_dma_config arc_dma_config_##inst = {                               \
-		.channels = DT_INST_PROP(inst, dma_channels),                                      \
-		.descriptors = DT_INST_PROP(inst, dma_descriptors),                                \
-		.max_block_size = DT_INST_PROP(inst, dma_max_block_size),                          \
-		.buffer_address_alignment = DT_INST_PROP(inst, buffer_address_alignment),          \
-		.interrupts_available = DT_INST_NODE_HAS_PROP(inst, interrupts),                   \
-		IF_ENABLED(DT_INST_NODE_HAS_PROP(inst, interrupts), ( \
-			.irq_config = arc_dma_irq_config_##inst, \
-		)) };        \
-                                                                                        \
-	BUILD_ASSERT(DT_INST_PROP(inst, dma_channels) <= ARC_DMA_MAX_CHANNELS);                    \
-	BUILD_ASSERT(DT_INST_PROP(inst, dma_descriptors) <= ARC_DMA_MAX_DESCRIPTORS);              \
-                                                                                                \
-	/* Allocate only the needed number of channels */                                          \
-	static struct arc_dma_channel arc_dma_channels_##inst[DT_INST_PROP(inst, dma_channels)];   \
-	/* Statically allocate transfer blocks - sized by max descriptors */                       \
-	static struct dma_block_config arc_dma_blocks_##inst[DT_INST_PROP(inst, dma_descriptors)]; \
-	static struct arc_dma_data arc_dma_data_##inst = {                                         \
-		.channels = arc_dma_channels_##inst,                                               \
-		.transfer_blocks = arc_dma_blocks_##inst,                                          \
-	};                                                                                         \
-                                                                                        \
-	DEVICE_DT_INST_DEFINE(inst, dma_arc_hs_init, NULL, &arc_dma_data_##inst,                   \
-			      &arc_dma_config_##inst, POST_KERNEL, CONFIG_DMA_INIT_PRIORITY,       \
-			      &dma_arc_hs_api);                                                    \
-                                                                                        \
-	IF_ENABLED(DT_INST_NODE_HAS_PROP(inst, interrupts), ( \
-		static void arc_dma_irq_config_##inst(void)                                        \
-		{                                                                                  \
-			LISTIFY(DT_NUM_IRQS(DT_DRV_INST(inst)),                                    \
-				CONFIGURE_ARC_DMA_IRQ, (), inst); \
-		} \
-	))
+static ATOMIC_DEFINE(arc_dma_channels_atomic, DT_INST_PROP(0, dma_channels));
+static struct arc_dma_channel arc_dma_channels[DT_INST_PROP(0, dma_channels)];
+static struct dma_block_config arc_dma_blocks[DT_INST_PROP(0, dma_descriptors)];
+static struct arc_dma_data arc_dma_data = {
+	.dma_ctx.magic = DMA_MAGIC,
+	.dma_ctx.atomic = arc_dma_channels_atomic,
+	.dma_ctx.dma_channels = DT_INST_PROP(0, dma_channels),
+	.channels = arc_dma_channels,
+	.transfer_blocks = arc_dma_blocks,
+};
 
-/* clang-format on */
-DT_INST_FOREACH_STATUS_OKAY(ARC_DMA_INIT)
+DEVICE_DT_INST_DEFINE(0, dma_arc_hs_init, NULL, &arc_dma_data, &arc_dma_config, POST_KERNEL,
+		      CONFIG_DMA_INIT_PRIORITY, &dma_arc_hs_api);
