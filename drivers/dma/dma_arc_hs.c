@@ -5,7 +5,6 @@
  */
 
 #include <errno.h>
-#include <string.h>
 #include <stdint.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/dma.h>
@@ -87,7 +86,7 @@ struct arc_dma_channel {
 	enum arc_dma_channel_state state;
 	struct dma_config config;
 	struct dma_block_config block_config; /* Copy of first block config */
-	uint32_t handle;                      /* Last block of the active transfer */
+	uint32_t handle;                      /* Last descriptor of the active transfer */
 };
 
 struct arc_dma_config {
@@ -106,8 +105,6 @@ struct arc_dma_data {
 	 * not be interleaved with another channel.
 	 */
 	struct k_spinlock lock;
-	/* Static block array for splitting large transfers - sized by max descriptors */
-	struct dma_block_config *transfer_blocks;
 	struct k_work_delayable completion_work; /* Only used without an interrupt */
 };
 
@@ -159,6 +156,7 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 	struct arc_dma_data *data = dev->data;
 	const struct dma_block_config *block;
 	struct arc_dma_channel *chan;
+	uint32_t descriptors = 0;
 	k_spinlock_key_t key;
 
 	if (channel >= dev_config->channels) {
@@ -170,12 +168,6 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 
 	if (config->block_count == 0) {
 		LOG_ERR("block_count must be at least 1");
-		return -EINVAL;
-	}
-
-	if (config->block_count > dev_config->descriptors) {
-		LOG_ERR("block_count %u exceeds max descriptors %u", config->block_count,
-			dev_config->descriptors);
 		return -EINVAL;
 	}
 
@@ -196,10 +188,17 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 
 	block = config->head_block;
 	for (uint32_t i = 0; i < config->block_count && block != NULL; i++) {
-		if (block->block_size == 0 || block->block_size > dev_config->max_block_size) {
-			LOG_ERR("Block %u: invalid size %u", i, block->block_size);
+		if (block->block_size == 0) {
+			LOG_ERR("Block %u is empty", i);
 			return -EINVAL;
 		}
+
+		descriptors += DIV_ROUND_UP(block->block_size, dev_config->max_block_size);
+		if (descriptors > dev_config->descriptors) {
+			LOG_ERR("Transfer needs more than %u descriptors", dev_config->descriptors);
+			return -EINVAL;
+		}
+
 		block = block->next_block;
 	}
 
@@ -231,10 +230,14 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 	return 0;
 }
 
-/* Queue up to count blocks on a channel and mark it active. The caller holds the lock. */
+/*
+ * Queue up to count blocks on a channel and mark it active. Blocks that are longer than the
+ * hardware can transfer at once take several descriptors. The caller holds the lock.
+ */
 static void dma_arc_hs_submit(const struct device *dev, uint32_t channel,
 			      const struct dma_block_config *block, uint32_t count)
 {
+	const struct arc_dma_config *dev_config = dev->config;
 	struct arc_dma_data *data = dev->data;
 	struct arc_dma_channel *chan = &data->channels[channel];
 
@@ -243,11 +246,17 @@ static void dma_arc_hs_submit(const struct device *dev, uint32_t channel,
 	for (uint32_t i = 0; i < count && block != NULL; i++) {
 		LOG_DBG("Channel %u block %u: src=0x%x, dst=0x%x, size=%u", channel, i,
 			block->source_address, block->dest_address, block->block_size);
-		dma_arc_hs_push_hw(block->source_address, block->dest_address, block->block_size);
+
+		for (uint32_t pos = 0; pos < block->block_size; pos += dev_config->max_block_size) {
+			dma_arc_hs_push_hw(
+				block->source_address + pos, block->dest_address + pos,
+				MIN(block->block_size - pos, dev_config->max_block_size));
+		}
+
 		block = block->next_block;
 	}
 
-	/* Blocks complete in order, so the transfer is done when the last block is */
+	/* Descriptors complete in order, so the transfer is done when the last one is */
 	chan->handle = z_arc_v2_aux_reg_read(DMA_C_HANDLE_AUX);
 	chan->state = ARC_DMA_ACTIVE;
 
@@ -399,8 +408,8 @@ static void dma_arc_hs_trigger_linked_channel(const struct device *dev,
 }
 
 /*
- * Complete the active transfer on a channel, if handle is its last block: run the callback, then
- * start the linked channel. Returns whether the handle matched.
+ * Complete the active transfer on a channel, if handle is its last descriptor: run the callback,
+ * then start the linked channel. Returns whether the handle matched.
  */
 static bool dma_arc_hs_complete(const struct device *dev, uint32_t channel, uint32_t handle)
 {
@@ -512,13 +521,19 @@ int dma_arc_hs_transfer(const struct device *dev, uint32_t channel, const void *
 			size_t len, k_timeout_t timeout)
 {
 	const struct arc_dma_config *dev_config = dev->config;
-	struct arc_dma_data *data = dev->data;
-	struct dma_config cfg = {0};
+	struct dma_block_config block = {
+		.source_address = (uint32_t)src,
+		.dest_address = (uint32_t)dst,
+		.block_size = len,
+	};
+	struct dma_config cfg = {
+		.channel_direction = MEMORY_TO_MEMORY,
+		.block_count = 1,
+		.head_block = &block,
+	};
 	struct dma_status stat;
-	k_timepoint_t end_time;
-	int rc;
-	size_t num_blocks;
-	size_t max_block_size;
+	k_timepoint_t end;
+	int ret;
 
 	if (!device_is_ready(dev)) {
 		LOG_ERR("DMA device not ready");
@@ -529,100 +544,37 @@ int dma_arc_hs_transfer(const struct device *dev, uint32_t channel, const void *
 		return 0;
 	}
 
-	/* Get alignment requirement from driver */
-	uint32_t required_alignment;
-	int ret = dma_get_attribute(dev, DMA_ATTR_BUFFER_ADDRESS_ALIGNMENT, &required_alignment);
+	if (!IS_ALIGNED(src, dev_config->buffer_address_alignment) ||
+	    !IS_ALIGNED(dst, dev_config->buffer_address_alignment)) {
+		LOG_ERR("src/dst not aligned to %u bytes", dev_config->buffer_address_alignment);
+		return -EINVAL;
+	}
 
+	ret = dma_config(dev, channel, &cfg);
 	if (ret < 0) {
-		LOG_ERR("Failed to get buffer address alignment: %d", ret);
 		return ret;
 	}
 
-	/* Validate address alignment */
-	uint32_t alignment_mask = required_alignment - 1;
-
-	if (((uintptr_t)src & alignment_mask) || ((uintptr_t)dst & alignment_mask)) {
-		LOG_ERR("src/dst not aligned to %u bytes", required_alignment);
-		return -EINVAL;
+	ret = dma_start(dev, channel);
+	if (ret < 0) {
+		return ret;
 	}
 
-	if (channel >= dev_config->channels) {
-		LOG_ERR("Invalid channel %u", channel);
-		return -EINVAL;
-	}
+	end = sys_timepoint_calc(timeout);
 
-	/* Get maximum block size from device tree configuration */
-	max_block_size = dev_config->max_block_size;
-
-	/* Calculate number of blocks needed to split the transfer */
-	num_blocks = (len + max_block_size - 1) / max_block_size;
-
-	/* Check if we exceed the maximum number of descriptors */
-	if (num_blocks > dev_config->descriptors) {
-		LOG_ERR("Transfer size %zu requires %zu blocks but only %u descriptors available",
-			len, num_blocks, dev_config->descriptors);
-		return -EINVAL;
-	}
-
-	/* Use statically allocated transfer_blocks array (no malloc needed) */
-	struct dma_block_config *blocks = data->transfer_blocks;
-
-	/* Split the transfer into multiple blocks */
-	size_t remaining = len;
-	uintptr_t src_addr = (uintptr_t)src;
-	uintptr_t dst_addr = (uintptr_t)dst;
-
-	for (size_t i = 0; i < num_blocks; i++) {
-		size_t block_len = (remaining > max_block_size) ? max_block_size : remaining;
-
-		memset(&blocks[i], 0, sizeof(struct dma_block_config));
-		blocks[i].source_address = src_addr;
-		blocks[i].dest_address = dst_addr;
-		blocks[i].block_size = block_len;
-		blocks[i].next_block = (i < num_blocks - 1) ? &blocks[i + 1] : NULL;
-
-		src_addr += block_len;
-		dst_addr += block_len;
-		remaining -= block_len;
-	}
-
-	if (num_blocks > 1) {
-		LOG_DBG("Split %zu-byte transfer into %zu blocks of max %zu bytes", len, num_blocks,
-			max_block_size);
-	}
-
-	cfg.channel_direction = MEMORY_TO_MEMORY;
-	cfg.head_block = blocks;
-	cfg.block_count = num_blocks;
-
-	rc = dma_config(dev, channel, &cfg);
-	if (rc < 0) {
-		return rc;
-	}
-
-	rc = dma_start(dev, channel);
-	if (rc < 0) {
-		return rc;
-	}
-
-	end_time = sys_timepoint_calc(timeout);
-
-	do {
-		if (dma_get_status(dev, channel, &stat) == 0 && !stat.busy) {
-			dma_stop(dev, channel);
+	while (true) {
+		ret = dma_get_status(dev, channel, &stat);
+		if (ret == 0 && !stat.busy) {
 			return 0;
 		}
 
-		/* Update timeout with remaining time */
-		timeout = sys_timepoint_timeout(end_time);
-
-		/* Busy wait for a short period */
-		if (!K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
-			k_busy_wait(100);
+		if (sys_timepoint_expired(end)) {
+			break;
 		}
-	} while (!K_TIMEOUT_EQ(timeout, K_NO_WAIT));
 
-	/* Timeout expired */
+		k_busy_wait(100);
+	}
+
 	dma_stop(dev, channel);
 	return -ETIMEDOUT;
 }
@@ -663,7 +615,7 @@ static void dma_arc_hs_isr(const void *arg)
 			for (; done != 0; done &= done - 1) {
 				uint32_t handle = group * 32 + find_lsb_set(done) - 1;
 
-				/* Only the last block of a transfer matches a channel */
+				/* Only the last descriptor of a transfer matches a channel */
 				for (uint32_t ch = 0; ch < config->channels; ch++) {
 					if (dma_arc_hs_complete(dev, ch, handle)) {
 						break;
@@ -746,13 +698,11 @@ static const struct arc_dma_config arc_dma_config = {
 
 static ATOMIC_DEFINE(arc_dma_channels_atomic, DT_INST_PROP(0, dma_channels));
 static struct arc_dma_channel arc_dma_channels[DT_INST_PROP(0, dma_channels)];
-static struct dma_block_config arc_dma_blocks[DT_INST_PROP(0, dma_descriptors)];
 static struct arc_dma_data arc_dma_data = {
 	.dma_ctx.magic = DMA_MAGIC,
 	.dma_ctx.atomic = arc_dma_channels_atomic,
 	.dma_ctx.dma_channels = DT_INST_PROP(0, dma_channels),
 	.channels = arc_dma_channels,
-	.transfer_blocks = arc_dma_blocks,
 };
 
 DEVICE_DT_INST_DEFINE(0, dma_arc_hs_init, NULL, &arc_dma_data, &arc_dma_config, POST_KERNEL,
