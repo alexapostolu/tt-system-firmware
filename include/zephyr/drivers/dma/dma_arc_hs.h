@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef ZEPHYR_INCLUDE_DRIVERS_DMA_DMA_ARC_HS_H_
+#define ZEPHYR_INCLUDE_DRIVERS_DMA_DMA_ARC_HS_H_
+
 #include <zephyr/drivers/dma.h>
 
 /**
@@ -17,6 +20,7 @@
  * @param timeout Timeout for the transfer
  * @return 0 on success, negative errno on error
  */
-
 int dma_arc_hs_transfer(const struct device *dev, uint32_t channel, const void *src, void *dst,
 			size_t len, k_timeout_t timeout);
+
+#endif /* ZEPHYR_INCLUDE_DRIVERS_DMA_DMA_ARC_HS_H_ */

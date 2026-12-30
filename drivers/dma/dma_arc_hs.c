@@ -12,7 +12,6 @@
 #include <zephyr/drivers/dma/dma_arc_hs.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/kernel.h>
-#include <zephyr/sys/barrier.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/irq.h>
 #include <zephyr/sys/atomic.h>
@@ -22,60 +21,54 @@
 
 #define DT_DRV_COMPAT snps_designware_dma_arc_hs
 
-/* The driver never programs DMA_C_SRC_HI_AUX or DMA_C_DST_HI_AUX */
+/* The driver does not program the high halves of the source and destination addresses */
 BUILD_ASSERT(!IS_ENABLED(CONFIG_DMA_64BIT), "64-bit DMA addresses are not supported");
 
-#define DMA_AUX_BASE           (0xd00)
-#define DMA_C_CTRL_AUX         (0xd00 + 0x0)
-#define DMA_C_CHAN_AUX         (0xd00 + 0x1)
-#define DMA_C_SRC_AUX          (0xd00 + 0x2)
-#define DMA_C_SRC_HI_AUX       (0xd00 + 0x3)
-#define DMA_C_DST_AUX          (0xd00 + 0x4)
-#define DMA_C_DST_HI_AUX       (0xd00 + 0x5)
-#define DMA_C_ATTR_AUX         (0xd00 + 0x6)
-#define DMA_C_LEN_AUX          (0xd00 + 0x7)
-#define DMA_C_HANDLE_AUX       (0xd00 + 0x8)
-#define DMA_C_STAT_AUX         (0xd00 + 0xc)
-#define DMA_C_INTSTAT_AUX      (0xd00 + 0xd)
-#define DMA_C_INTSTAT_CLR_AUX  (0xd00 + 0xe)
-/* DMA_C_INTSTAT_AUX bit definitions */
-#define DMA_C_INTSTAT_DONE     (1 << 0) /* D: Transfer complete */
-#define DMA_C_INTSTAT_BUS_ERR  (1 << 1) /* B: Bus error */
-#define DMA_C_INTSTAT_OVERFLOW (1 << 2) /* O: Channel overflow */
+/* Client registers, for the channel selected by DMA_C_CHAN_AUX */
+#define DMA_AUX_BASE          0xd00
+#define DMA_C_CHAN_AUX        (DMA_AUX_BASE + 0x1)
+#define DMA_C_SRC_AUX         (DMA_AUX_BASE + 0x2)
+#define DMA_C_DST_AUX         (DMA_AUX_BASE + 0x4)
+#define DMA_C_ATTR_AUX        (DMA_AUX_BASE + 0x6)
+#define DMA_C_LEN_AUX         (DMA_AUX_BASE + 0x7)
+#define DMA_C_HANDLE_AUX      (DMA_AUX_BASE + 0x8)
+#define DMA_C_INTSTAT_AUX     (DMA_AUX_BASE + 0xd)
+#define DMA_C_INTSTAT_CLR_AUX (DMA_AUX_BASE + 0xe)
 
-#define DMA_S_CTRL_AUX      (0xd00 + 0x10)
-#define DMA_S_BASEC_AUX(ch) (0xd00 + 0x83 + ((ch) * 8))
-#define DMA_S_LASTC_AUX(ch) (0xd00 + 0x84 + ((ch) * 8))
-#define DMA_S_STATC_AUX(ch) (0xd00 + 0x86 + ((ch) * 8))
-#define DMA_S_DONESTATD_AUX(d)                                                                     \
-	(0xd00 + 0x20 + (d)) /* Descriptor selection. Each D stores descriptors d*32 +: 32 */
-#define DMA_S_DONESTATD_CLR_AUX(d) (0xd00 + 0x40 + (d))
+/* DMA_C_ATTR_AUX bits */
+#define ARC_DMA_SET_DONE_ATTR BIT(0) /* Set done without triggering interrupt */
+#define ARC_DMA_INT_EN_ATTR   BIT(1) /* Enable interrupt on completion */
+#define ARC_DMA_NP_ATTR       BIT(3) /* Enable non posted writes */
 
-/* Macros for shift, mask, and bit operations */
-#define DMA_ARC_HS_GET_GROUP(handle)   ((handle) >> 5)   /* Extract group index (upper bits) */
-#define DMA_ARC_HS_GET_BIT_POS(handle) ((handle) & 0x1f) /* Extract bit position (lower 5 bits) */
-#define DMA_ARC_HS_BITMASK(handle)                                                                 \
-	(1U << DMA_ARC_HS_GET_BIT_POS(handle)) /* Set bit at position                              \
-						*/
+/* DMA_C_INTSTAT_AUX bits */
+#define DMA_C_INTSTAT_DONE     BIT(0) /* D: Transfer complete */
+#define DMA_C_INTSTAT_BUS_ERR  BIT(1) /* B: Bus error */
+#define DMA_C_INTSTAT_OVERFLOW BIT(2) /* O: Channel overflow */
 
-/* ARC DMA Attribute Flags */
-#define ARC_DMA_NP_ATTR             (1 << 3) /* Enable non posted writes */
-#define ARC_DMA_SET_DONE_ATTR       (1 << 0) /* Set done without triggering interrupt */
-#define ARC_DMA_INT_EN_ATTR         (1 << 1) /* Enable interrupt on completion */
-#define ARC_DMA_MAX_CHANNELS        16
-#define ARC_DMA_MAX_DESCRIPTORS     256
-/* Use the actual configured channels for this instance */
-#define ARC_DMA_CONFIGURED_CHANNELS DT_INST_PROP(0, dma_channels)
-#define ARC_DMA_ATOMIC_WORDS        ATOMIC_BITMAP_SIZE(ARC_DMA_MAX_CHANNELS)
+/* Server registers */
+#define DMA_S_CTRL_AUX             (DMA_AUX_BASE + 0x10)
+#define DMA_S_BASEC_AUX(ch)        (DMA_AUX_BASE + 0x83 + ((ch) * 8))
+#define DMA_S_LASTC_AUX(ch)        (DMA_AUX_BASE + 0x84 + ((ch) * 8))
+#define DMA_S_STATC_AUX(ch)        (DMA_AUX_BASE + 0x86 + ((ch) * 8))
+/* Done bits of 32 descriptors: group d holds descriptors d * 32 to d * 32 + 31 */
+#define DMA_S_DONESTATD_AUX(d)     (DMA_AUX_BASE + 0x20 + (d))
+#define DMA_S_DONESTATD_CLR_AUX(d) (DMA_AUX_BASE + 0x40 + (d))
+
+/* A handle is a descriptor index: the upper bits select the done group, the lower 5 the bit */
+#define DMA_ARC_HS_GET_GROUP(handle) ((handle) >> 5)
+#define DMA_ARC_HS_BITMASK(handle)   BIT((handle) & 0x1f)
+
+#define ARC_DMA_MAX_CHANNELS    16
+#define ARC_DMA_MAX_DESCRIPTORS 256
+#define ARC_DMA_ATOMIC_WORDS    ATOMIC_BITMAP_SIZE(ARC_DMA_MAX_CHANNELS)
 
 LOG_MODULE_REGISTER(dma_arc, CONFIG_DMA_LOG_LEVEL);
 
 enum arc_dma_channel_state {
-	ARC_DMA_FREE = 0,  /* Channel not allocated */
-	ARC_DMA_IDLE,      /* Allocated but stopped */
-	ARC_DMA_PREPARED,  /* Configured, ready to start */
-	ARC_DMA_ACTIVE,    /* Transfer in progress */
-	ARC_DMA_SUSPENDED, /* Transfer suspended */
+	ARC_DMA_FREE = 0, /* Channel not allocated */
+	ARC_DMA_IDLE,     /* Allocated but stopped */
+	ARC_DMA_PREPARED, /* Configured, ready to start */
+	ARC_DMA_ACTIVE,   /* Transfer in progress */
 };
 
 struct arc_dma_channel {
@@ -90,14 +83,9 @@ struct arc_dma_channel {
 };
 
 struct arc_dma_config {
-	uint32_t base;
 	uint32_t channels;
 	uint32_t descriptors;
-	uint32_t max_burst_size;
-	uint32_t max_pending_transactions;
-	uint32_t buffer_size;
 	uint32_t max_block_size;
-	bool coherency_support;
 	uint32_t buffer_address_alignment;
 	bool interrupts_available;
 	void (*irq_config)(void);
@@ -133,34 +121,25 @@ static void dma_arc_hs_init_channel_hw(uint32_t dma_ch, uint32_t base, uint32_t 
 	z_arc_v2_aux_reg_write(DMA_S_STATC_AUX(dma_ch), 0x1); /* Enable dma_ch */
 }
 
-static void dma_arc_hs_start_hw(uint32_t dma_ch, const void *p_src, void *p_dst, uint32_t len,
-				uint32_t attr)
+/* Queue a transfer on the currently selected channel */
+static void dma_arc_hs_next_hw(const void *p_src, void *p_dst, uint32_t len, uint32_t attr)
 {
-	z_arc_v2_aux_reg_write(DMA_C_CHAN_AUX, dma_ch);
 	z_arc_v2_aux_reg_write(DMA_C_SRC_AUX, (uint32_t)p_src);
 	z_arc_v2_aux_reg_write(DMA_C_DST_AUX, (uint32_t)p_dst);
 	z_arc_v2_aux_reg_write(DMA_C_ATTR_AUX, attr);
 	z_arc_v2_aux_reg_write(DMA_C_LEN_AUX, len);
 }
 
-/* Queue a transfer on the currently selected channel (for multi-block) */
-static void dma_arc_hs_next_hw(const void *p_src, void *p_dst, uint32_t len, uint32_t attr)
+static void dma_arc_hs_start_hw(uint32_t dma_ch, const void *p_src, void *p_dst, uint32_t len,
+				uint32_t attr)
 {
-	/* Don't write DMA_C_CHAN_AUX - use currently selected channel */
-	z_arc_v2_aux_reg_write(DMA_C_SRC_AUX, (uint32_t)p_src);
-	z_arc_v2_aux_reg_write(DMA_C_DST_AUX, (uint32_t)p_dst);
-	z_arc_v2_aux_reg_write(DMA_C_ATTR_AUX, attr);
-	z_arc_v2_aux_reg_write(DMA_C_LEN_AUX, len);
+	z_arc_v2_aux_reg_write(DMA_C_CHAN_AUX, dma_ch);
+	dma_arc_hs_next_hw(p_src, p_dst, len, attr);
 }
 
 static uint32_t dma_arc_hs_get_handle_hw(void)
 {
 	return z_arc_v2_aux_reg_read(DMA_C_HANDLE_AUX);
-}
-
-static inline uint32_t dma_arc_hs_poll_busy_hw(void)
-{
-	return z_arc_v2_aux_reg_read(DMA_C_STAT_AUX);
 }
 
 static void dma_arc_hs_clear_done_hw(uint32_t handle)
@@ -170,13 +149,10 @@ static void dma_arc_hs_clear_done_hw(uint32_t handle)
 }
 
 #if !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts)
-static uint32_t dma_arc_hs_get_done_hw(uint32_t handle)
+static bool dma_arc_hs_get_done_hw(uint32_t handle)
 {
-	uint32_t volatile state =
-		(z_arc_v2_aux_reg_read(DMA_S_DONESTATD_AUX(DMA_ARC_HS_GET_GROUP(handle) & 0x7))) >>
-		DMA_ARC_HS_GET_BIT_POS(handle);
-
-	return state & 0x1;
+	return z_arc_v2_aux_reg_read(DMA_S_DONESTATD_AUX(DMA_ARC_HS_GET_GROUP(handle))) &
+	       DMA_ARC_HS_BITMASK(handle);
 }
 #endif /* !DT_ALL_INST_HAS_PROP_STATUS_OKAY(interrupts) */
 
@@ -199,9 +175,6 @@ static int dma_arc_hs_config(const struct device *dev, uint32_t channel, struct 
 	}
 
 	__ASSERT(config != NULL, "Invalid config pointer");
-	__ASSERT(dev_config->descriptors <= ARC_DMA_MAX_DESCRIPTORS,
-		 "Driver supports up to 256 descriptors (8 groups)");
-	__ASSERT(dev_config->channels <= ARC_DMA_MAX_CHANNELS, "Driver supports up to 16 channels");
 
 	if (config->block_count == 0) {
 		LOG_ERR("block_count must be at least 1");
@@ -507,9 +480,9 @@ static int dma_arc_hs_status_poll(const struct device *dev, struct arc_dma_chann
 	uint32_t channel = chan - data->channels;
 
 	hw_key = k_spin_lock(&chan->hw_lock);
-	uint32_t done_status = dma_arc_hs_get_done_hw(chan->handle);
+	bool done = dma_arc_hs_get_done_hw(chan->handle);
 
-	if (done_status == 0) {
+	if (!done) {
 		/* Transfer still in progress */
 		stat->busy = true;
 		if (chan->config.head_block) {
@@ -786,9 +759,9 @@ static void dma_arc_hs_check_completion(const struct device *dev, uint32_t chann
 	}
 
 	/* Check hardware status directly */
-	uint32_t done_status = dma_arc_hs_get_done_hw(handle);
+	bool done = dma_arc_hs_get_done_hw(handle);
 
-	if (done_status == 0) {
+	if (!done) {
 		/* Transfer still running */
 		k_spin_unlock(&chan->hw_lock, hw_key);
 		return;
@@ -1016,20 +989,18 @@ static int dma_arc_hs_init(const struct device *dev)
 		   (static void arc_dma_irq_config_##inst(void);)) \
                                                                                                 \
 	static const struct arc_dma_config arc_dma_config_##inst = {                               \
-		.base = DMA_AUX_BASE, /*not in addressable memory*/                                \
 		.channels = DT_INST_PROP(inst, dma_channels),                                      \
 		.descriptors = DT_INST_PROP(inst, dma_descriptors),                                \
-		.max_burst_size = DT_INST_PROP(inst, max_burst_size),                              \
-		.max_pending_transactions = DT_INST_PROP(inst, max_pending_transactions),          \
-		.buffer_size = DT_INST_PROP(inst, buffer_size),                                    \
 		.max_block_size = DT_INST_PROP(inst, dma_max_block_size),                          \
-		.coherency_support = DT_INST_PROP(inst, coherency_support),                        \
 		.buffer_address_alignment = DT_INST_PROP(inst, buffer_address_alignment),          \
 		.interrupts_available = DT_INST_NODE_HAS_PROP(inst, interrupts),                   \
 		IF_ENABLED(DT_INST_NODE_HAS_PROP(inst, interrupts), ( \
 			.irq_config = arc_dma_irq_config_##inst, \
 		)) };        \
                                                                                         \
+	BUILD_ASSERT(DT_INST_PROP(inst, dma_channels) <= ARC_DMA_MAX_CHANNELS);                    \
+	BUILD_ASSERT(DT_INST_PROP(inst, dma_descriptors) <= ARC_DMA_MAX_DESCRIPTORS);              \
+                                                                                                \
 	/* Allocate only the needed number of channels */                                          \
 	static struct arc_dma_channel arc_dma_channels_##inst[DT_INST_PROP(inst, dma_channels)];   \
 	/* Statically allocate transfer blocks - sized by max descriptors */                       \
